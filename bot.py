@@ -152,7 +152,7 @@ def remember_forward(sent, user_id, username, query_text=""):
         save_db()
 
 
-def forward_query(username, query_text, saved_at=None, user_id=None, photo=None):
+def forward_query(username, query_text, saved_at=None, user_id=None, photo=None, silent=None):
     text = f"📌 Query from {username}\n\n{query_text}".strip()
     if saved_at:
         text += f"\n\n(saved on {saved_at})"
@@ -160,7 +160,7 @@ def forward_query(username, query_text, saved_at=None, user_id=None, photo=None)
     if photo:  # a chart the member posted, sent on by Doc with /forward
         sent = bot.send_photo(CHAT_ID, photo, caption=text[:1024], message_thread_id=QUERY_TOPIC)
     else:
-        sent = bot.send_message(CHAT_ID, text, message_thread_id=QUERY_TOPIC, disable_notification=bool(saved_at))
+        sent = bot.send_message(CHAT_ID, text, message_thread_id=QUERY_TOPIC, disable_notification=bool(saved_at) if silent is None else silent)
     if user_id:
         remember_forward(sent, user_id, username, query_text)
 
@@ -283,6 +283,42 @@ def forward_for_member(message):
     except Exception as e:
         print(f"❌ Could not forward for Doc: {e}")
         doc_note(message, "🙏 Doc, sorry, I couldn't forward that one. Please try again.")
+
+
+@bot.message_handler(commands=["now"])
+def send_saved_now(message):
+    """Doc (15 Nov): /now in the Query or Discussion topic sends every saved query to the Query topic straight away
+    (instead of waiting for 12:00 AM), so he can answer them in his spare evenings and weekends. They were already
+    counted in the member's weekly query when saved, so nothing changes in the quota. Doc only; others are ignored."""
+    if not message.from_user or message.from_user.id != DOC_ID or message.chat.id != CHAT_ID:
+        return
+    if message.message_thread_id not in (QUERY_TOPIC, DISCUSSION_TOPIC):
+        return
+    try:
+        bot.delete_message(CHAT_ID, message.message_id)  # keep the topic clean
+    except Exception:
+        pass
+    with lock:
+        due = [s for s in db["saved"] if not s.get("sent")]
+    sent_n = 0
+    for s in due:
+        name = s["username"] if s.get("display") else f"@{s['username']}"
+        try:
+            forward_query(name, s["text"], saved_at=s["asked"], user_id=s.get("user_id"), silent=False)
+        except Exception as e:
+            print(f"❌ /now could not forward a saved query from {name}: {e}")
+            continue
+        with lock:
+            s["sent"] = True
+            save_db()
+        sent_n += 1
+        time.sleep(0.5)
+    failed = len(due) - sent_n
+    text = ("🙏 Doc, there are no saved queries waiting right now." if not due else
+            f"✅ Doc, I've sent {sent_n} saved {'query' if sent_n == 1 else 'queries'} to the Query topic."
+            + (f" {failed} could not be sent; please try /now again." if failed else ""))
+    doc_note(message, text)
+    print(f"📨 /now: sent {sent_n} of {len(due)} saved queries")
 
 
 def doc_note(message, text):
@@ -633,8 +669,9 @@ def main():
     print(f"Market Days Only (Mon-Fri, excluding NSE holidays); late queries can be saved for the next window")
     print(f"DB file: {DB_FILE} ({len(db['user_queries'])} members, {len([s for s in db['saved'] if not s.get('sent')])} saved queries)")
     print("="*60)
-    try:  # "/forward" in Doc's command menu in the group only; members don't see it
-        bot.set_my_commands([types.BotCommand("forward", "Reply to a member's message to forward it as their query")],
+    try:  # "/forward" and "/now" in Doc's command menu in the group only; members don't see them
+        bot.set_my_commands([types.BotCommand("forward", "Reply to a member's message to forward it as their query"),
+                             types.BotCommand("now", "Send the saved queries to the Query topic now")],
                             scope=types.BotCommandScopeChatMember(CHAT_ID, DOC_ID))
     except Exception as e:
         print(f"⚠️ Could not set Doc's command menu: {e}")
