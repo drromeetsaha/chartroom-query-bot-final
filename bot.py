@@ -575,6 +575,10 @@ def member_changed(update):
                          "name": " ".join(filter(None, [user.first_name, user.last_name])), "ts": now, "how": how})
             print(f"👋 {display_name(user)} left the group ({how})")
         elif now_in and not was_in:
+            joined = db.setdefault("joined", [])  # every join, for matching Superprofile payments to Telegram people
+            joined.append({"user_id": user.id, "username": user.username or "",
+                           "name": " ".join(filter(None, [user.first_name, user.last_name])), "ts": now})
+            del joined[:-5000]
             back = [e for e in left if e["user_id"] == user.id and not e.get("back")]
             for e in back:
                 e["back"] = now
@@ -689,6 +693,39 @@ def main():
     threading.Thread(target=housekeeping, daemon=True).start()
     bot.remove_webhook()
     bot.infinity_polling(allowed_updates=["message", "callback_query", "chat_member"])
+
+
+# --- Join log for Doc's plan-expiry DM (20 Nov): a read-only, key-protected list of who joined and when ------
+JOINS_KEY = os.environ.get("JOINS_KEY", "")
+
+
+def serve_joins():
+    """GET /joins?key=... returns the join log as JSON. Off unless JOINS_KEY (16+ chars) is set. Read-only."""
+    import hmac
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urlparse(self.path)
+            key = (parse_qs(u.query).get("key") or [""])[0]
+            if u.path != "/joins" or not hmac.compare_digest(key, JOINS_KEY):
+                self.send_response(404); self.end_headers(); return
+            with lock:
+                body = json.dumps({"joined": db.get("joined", [])}, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass  # never log the key
+
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), H).serve_forever()
+
+
+if len(JOINS_KEY) >= 16:
+    threading.Thread(target=serve_joins, daemon=True).start()
 
 
 if __name__ == "__main__":
