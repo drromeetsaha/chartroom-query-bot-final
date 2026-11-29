@@ -1,3 +1,5 @@
+import hide_token
+hide_token.install()  # no output may ever carry the bot token; must come before telebot sets up its logging
 import os
 import re
 import html
