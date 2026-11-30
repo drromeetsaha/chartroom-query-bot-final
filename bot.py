@@ -6,6 +6,7 @@ import html
 import json
 import time
 import threading
+from urllib.parse import quote
 import telebot
 from telebot import types
 from datetime import datetime, timedelta
@@ -538,6 +539,34 @@ COSMOFEED_BOT = 5261821877   # SuperProfile's bot removes members whose plan has
 LEAVERS_AT = 16 * 60 + 45    # the day's list goes to Doc at 4:45 PM IST (every day: plans end on weekends too)
 IN_GROUP = ("member", "administrator", "creator")
 
+# One-tap buttons on that list (Doc, 30 Nov): each opens the member's chat with this message typed; Doc presses send.
+LEAVER_MESSAGE = """Hi! I see that ur subscription has run out.
+If you found the channel useful and would like to re-subscribe please use the following discount code-
+
+For 3 month place code - 10
+For 6 month place code - 15
+For 12 month place code - 20
+
+For 10,15 and 20% flat off respectively.
+
+At checkout, enter 10, 15 or 20 in the 'Coupon code' box, as per your plan.
+
+Link: https://cosmofeed.com/vig/683f9c20f8156300136290a1
+
+Thanks!"""
+BUTTON_HINT = " A ✉️ button opens their chat with the message typed; you press send."
+# Same caps as tools/expiry_dm.py (Telegram's text limit is 4096; the button figures are cautious ones)
+PAGE_CHARS = 3400        # list part size
+MAX_BUTTONS = 100        # per message
+MAX_MARKUP_BYTES = 9500  # reply_markup JSON per message
+MAX_URL = 2048           # one button link
+MAX_LABEL = 40           # characters in a button label
+# letters, digits, underscore; 5 to 32; starts with a letter, does not end with an underscore
+USERNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]")
+# t.me paths that are Telegram features, not people
+RESERVED = {"share", "proxy", "socks", "login", "joinchat", "addstickers", "addemoji", "addlist",
+            "addtheme", "confirmphone", "setlanguage", "contact", "boost", "invoice", "giftcode"}
+
 
 def note_activity(messages):
     """Sees every group message before the handlers: who wrote in Discussion, and when they were last active."""
@@ -603,16 +632,144 @@ def leaver_line(e):
     return f"• {who} ({e['how']})" + (f" · {seen}" if seen else "")
 
 
-def leavers_text(entries, title):
-    gone = [e for e in entries if not e.get("back")]
+def markup_size(buttons):
+    """Bytes of the keyboard as sent, one button per row (non-ASCII escaped, so never under-counted)."""
+    return len(json.dumps({"inline_keyboard": [[{"text": t, "url": u}] for t, u in buttons]}).encode())
+
+
+def leaver_button(e):
+    """(label, link) that opens the member's chat with LEAVER_MESSAGE typed, or None without a usable @username."""
+    u = (e.get("username") or "").removeprefix("@")
+    if not USERNAME_RE.fullmatch(u) or u.lower() in RESERVED:
+        return None
+    url = f"https://t.me/{u}?text=" + quote(LEAVER_MESSAGE, safe="")
+    label = f"✉️ @{u}"
+    label = label if len(label) <= MAX_LABEL else label[:MAX_LABEL - 1] + "…"
+    if len(url) > MAX_URL or markup_size([(label, url)]) > MAX_MARKUP_BYTES:
+        return None
+    return label, url
+
+
+def keyboard(buttons):
+    markup = types.InlineKeyboardMarkup()
+    for label, url in buttons:
+        markup.row(types.InlineKeyboardButton(label, url=url))
+    return markup
+
+
+def text_size(text):
+    return len(text.encode("utf-16-le")) // 2  # how Telegram counts characters
+
+
+def leaver_pages(entries, title):
+    """-> (parts, copy_needed). The list split on whole lines, so each part's buttons match its own lines.
+    A part is {"text", "plain" (the text if it goes without buttons), "buttons", "entries"}.
+    copy_needed: someone still gone has no button, so Doc needs the message to copy."""
+    gone = sorted((e for e in entries if not e.get("back")), key=lambda e: -e["ts"])
     back = [e for e in entries if e.get("back")]
-    lines = [title] + [leaver_line(e) for e in sorted(gone, key=lambda e: -e["ts"])]
-    if back:
-        lines.append("\n🎉 Already back: " + ", ".join(
-            f'@{html.escape(e["username"])}' if e["username"] else html.escape(e["name"] or "a member") for e in back))
+    blocks, with_button, copy_needed = [], set(), False  # blocks: (line, button or None, entries on that line)
+    for e in gone:
+        line, button = leaver_line(e), None
+        if e["user_id"] not in with_button:  # one button per member
+            try:
+                button = leaver_button(e)
+            except Exception as ex:
+                print(f"⚠️ Could not build a leaver button: {type(ex).__name__}")
+            if button:
+                with_button.add(e["user_id"])
+            else:
+                copy_needed = True
+        blocks.append((line, button, [e]))
+    chunk, on_line = "\n🎉 Already back: ", []
+    for e in back:
+        name = f'@{html.escape(e["username"])}' if e["username"] else html.escape(e["name"] or "a member")
+        if on_line and text_size(chunk + ", " + name) > PAGE_CHARS:
+            blocks.append((chunk, None, on_line))
+            chunk, on_line = name, []
+        else:
+            chunk += (", " if on_line else "") + name
+        on_line.append(e)
+    if on_line:
+        blocks.append((chunk, None, on_line))
     if gone:
-        lines.append("\nTap a name to open their chat.")
-    return "\n".join(lines)
+        blocks.append(("\nTap a name to open their chat.", None, []))
+
+    parts, cur = [], {"text": title, "plain": title, "buttons": [], "entries": []}
+    for i, (line, button, on_line) in enumerate(blocks):
+        hint = BUTTON_HINT if gone and with_button and i == len(blocks) - 1 else ""  # on the closing line only
+        more = cur["buttons"] + ([button] if button else [])
+        full = button and (len(more) > MAX_BUTTONS or markup_size(more) > MAX_MARKUP_BYTES)
+        if cur["entries"] and (text_size(cur["text"] + "\n" + line + hint) > PAGE_CHARS or full):
+            parts.append(cur)
+            line = line.lstrip("\n")
+            cur = {"text": line + hint, "plain": line, "buttons": [], "entries": []}
+        else:
+            cur["text"] += "\n" + line + hint
+            cur["plain"] += "\n" + line
+        cur["entries"] += on_line
+        if button:
+            cur["buttons"].append(button)
+    parts.append(cur)
+    return parts, copy_needed
+
+
+def attempt(send, text, markup=None):
+    """-> (delivered, Telegram's error code, or None if there was no clear answer)."""
+    options = {"parse_mode": "HTML", "disable_web_page_preview": True}
+    if markup:
+        options["reply_markup"] = markup
+    for again in (True, False):
+        try:
+            send(text, **options)
+            return True, None
+        except Exception as ex:
+            code = getattr(ex, "error_code", None)
+            print(f"❌ Could not send Doc the leavers list: {ex}")
+            if code != 429 or not again:
+                return False, code
+            try:  # "too many requests": nothing arrived, so wait as asked and try once more
+                wait = float(ex.result_json["parameters"]["retry_after"])
+            except Exception:
+                wait = 5
+            time.sleep(min(max(wait, 1), 30))
+
+
+def refused(code):
+    """Telegram clearly said no, so nothing arrived and sending again cannot repeat it."""
+    return code is not None and 400 <= code < 500
+
+
+def send_leavers(send, entries, title):
+    """Sends Doc the list through send(text, **options).
+    -> (all parts delivered, entries on parts Telegram clearly refused)."""
+    try:
+        parts, copy_needed = leaver_pages(entries, title)
+    except Exception as ex:
+        print(f"❌ Could not build the leavers list: {ex}")
+        return False, list(entries)
+    lost, sent = [], 0
+    for n, p in enumerate(parts):
+        if n:
+            time.sleep(1)
+        markup = None
+        try:
+            markup = keyboard(p["buttons"]) if p["buttons"] else None
+        except Exception as ex:
+            print(f"⚠️ Could not build the leaver buttons: {type(ex).__name__}")
+            copy_needed = True
+        ok, code = attempt(send, p["text"] if markup else p["plain"], markup)
+        if not ok and markup and refused(code) and code != 429:
+            ok, code = attempt(send, p["plain"])  # once, without the buttons
+        if ok:
+            sent += 1
+        elif refused(code):
+            lost += p["entries"]
+    if copy_needed and sent:
+        try:  # for members without a button: just the message, ready to copy
+            bot.send_message(DOC_ID, LEAVER_MESSAGE, disable_web_page_preview=True)
+        except Exception as ex:
+            print(f"❌ Could not send Doc the message to copy: {ex}")
+    return sent == len(parts), lost
 
 
 def report_leavers(now):
@@ -631,11 +788,15 @@ def report_leavers(now):
     gone = sum(1 for e in new if not e.get("back"))
     title = (f"\U0001f64f Doc, {gone} {'member' if gone == 1 else 'members'} left the group today:" if gone
              else "\U0001f64f Doc, nobody is missing today:")
-    try:
-        bot.send_message(DOC_ID, leavers_text(new, title), parse_mode="HTML", disable_web_page_preview=True)
+    done, lost = send_leavers(lambda text, **options: bot.send_message(DOC_ID, text, **options), new, title)
+    if done:
         print(f"🔔 Sent Doc today's leavers ({gone})")
-    except Exception as e:
-        print(f"❌ Could not send Doc the leavers list: {e}")
+    if lost:  # refused by Telegram, so Doc never got these: put them on tomorrow's list
+        with lock:
+            for e in lost:
+                e.pop("reported", None)
+            save_db()
+        print(f"⚠️ {len(lost)} leaver entries not delivered; they stay for tomorrow's list")
 
 
 @bot.message_handler(commands=["left"], func=lambda m: m.chat.type == "private" and m.from_user.id == DOC_ID)
@@ -648,8 +809,8 @@ def left_lately(message):
         bot.reply_to(message, f"🙏 Nobody has left in the last {days} days.")
         return
     gone = sum(1 for e in entries if not e.get("back"))
-    bot.reply_to(message, leavers_text(entries, f"🙏 {gone} left in the last {days} days:"),
-                 parse_mode="HTML", disable_web_page_preview=True)
+    send_leavers(lambda text, **options: bot.reply_to(message, text, **options),
+                 entries, f"🙏 {gone} left in the last {days} days:")
 
 
 @bot.message_handler(commands=['start'])
