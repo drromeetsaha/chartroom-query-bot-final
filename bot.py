@@ -31,14 +31,14 @@ NSE_HOLIDAYS = [
 ]
 
 WINDOW_END_MINUTES = 15 * 60 + 30   # queries are taken 12:00 AM - 3:30 PM IST
-NOTE_LIFETIME = 60                  # rejection notes delete themselves after a minute
-OFFER_LIFETIME = 10 * 60            # "forward at the next window?" buttons expire
+NOTE_LIFETIME = 60                  # (no longer used: the bot never deletes messages)
+OFFER_LIFETIME = 10 * 60            # "forward at the next window?" buttons expire (message stays, buttons removed)
 
 # Weekly counts and saved queries live on a Railway volume so restarts don't reset them
 DB_FILE = "/app/data/query_bot_db.json" if os.path.isdir("/app/data") else "query_bot_db.json"
 lock = threading.Lock()
 offers = {}      # offer message id -> pending yes/no choice
-deletions = []   # (delete_at, message_id) of notes to remove
+expiries = []    # (expire_at, message_id) of offers whose buttons are removed; messages are never deleted
 
 
 def load_db():
@@ -127,16 +127,16 @@ def when_text(target, now):
 
 
 def send_note(message, text, lifetime=NOTE_LIFETIME, markup=None):
-    """Reply in Discussion; the note deletes itself after `lifetime` seconds."""
+    """Reply in Discussion. The note stays; an offer's buttons are removed after `lifetime` seconds."""
     sent = bot.send_message(
         CHAT_ID, text,
         message_thread_id=DISCUSSION_TOPIC,
         reply_to_message_id=message.message_id,
         reply_markup=markup,
     )
-    if lifetime:
+    if lifetime and markup is not None:
         with lock:
-            deletions.append((time.time() + lifetime, sent.message_id))
+            expiries.append((time.time() + lifetime, sent.message_id))
     return sent
 
 
@@ -256,10 +256,6 @@ def forward_for_member(message):
     (even if they've used this week's), and counts as their query for the week. "/forward tao usdt" uses his words."""
     if not message.from_user or message.from_user.id != DOC_ID or message.chat.id != CHAT_ID:
         return
-    try:
-        bot.delete_message(CHAT_ID, message.message_id)  # keep the topic clean
-    except Exception:
-        pass
     asked = message.reply_to_message
     if (asked is None or asked.message_id == message.message_thread_id or not asked.from_user
             or asked.from_user.is_bot or asked.from_user.id == DOC_ID):
@@ -278,10 +274,8 @@ def forward_for_member(message):
         forward_query(username, query_text, user_id=user_id, photo=photo)
         with lock:
             record_query(user_id, week_start_of(get_current_ist()))
-        sent = bot.send_message(CHAT_ID, "✅ Doc has forwarded your query to the Query topic 🙏",
-                                message_thread_id=message.message_thread_id, reply_to_message_id=asked.message_id)
-        with lock:
-            deletions.append((time.time() + OFFER_LIFETIME, sent.message_id))
+        bot.send_message(CHAT_ID, "✅ Doc has forwarded your query to the Query topic 🙏",
+                         message_thread_id=message.message_thread_id, reply_to_message_id=asked.message_id)
         print(f"📨 Doc forwarded a query from {username}")
     except Exception as e:
         print(f"❌ Could not forward for Doc: {e}")
@@ -297,10 +291,6 @@ def send_saved_now(message):
         return
     if message.message_thread_id not in (QUERY_TOPIC, DISCUSSION_TOPIC):
         return
-    try:
-        bot.delete_message(CHAT_ID, message.message_id)  # keep the topic clean
-    except Exception:
-        pass
     with lock:
         due = [s for s in db["saved"] if not s.get("sent")]
     sent_n = 0
@@ -325,11 +315,9 @@ def send_saved_now(message):
 
 
 def doc_note(message, text):
-    """A short note to Doc in the topic he used; it deletes itself after a minute."""
+    """A short note to Doc in the topic he used; it stays."""
     try:
-        sent = bot.send_message(CHAT_ID, text, message_thread_id=message.message_thread_id)
-        with lock:
-            deletions.append((time.time() + NOTE_LIFETIME, sent.message_id))
+        bot.send_message(CHAT_ID, text, message_thread_id=message.message_thread_id)
     except Exception as e:
         print(f"❌ Could not send Doc a note: {e}")
 
@@ -441,7 +429,7 @@ def handle_offer_choice(call):
     try:
         if call.data == "qskip":
             bot.answer_callback_query(call.id, "👍 No problem.")
-            bot.delete_message(CHAT_ID, offer_id)
+            bot.edit_message_text("👍 No problem, thank you 🙏", CHAT_ID, offer_id, reply_markup=None)
             return
         target = datetime.fromtimestamp(offer["target"], IST)
         week = week_start_of(target)
@@ -455,9 +443,8 @@ def handle_offer_choice(call):
                                     "target": offer["target"], "asked": offer["asked"], "sent": False})
                 save_db()
                 text = f"✅ Done! Your query will be forwarded to Doc at {when_text(target, get_current_ist())}. Thank you 🙏"
-            deletions.append((time.time() + NOTE_LIFETIME, offer_id))
         bot.answer_callback_query(call.id)
-        bot.edit_message_text(text, CHAT_ID, offer_id)
+        bot.edit_message_text(text, CHAT_ID, offer_id, reply_markup=None)
         print(f"💾 Query from {offer['username']}: {text}")
     except Exception as e:
         print(f"❌ ERROR: {e}\n")
@@ -503,14 +490,14 @@ def remind_doc(now):
 
 
 def housekeeping():
-    """Every 20 s: forward saved queries that are due, and remove notes and offers whose time is up."""
+    """Every 20 s: forward saved queries that are due, and remove the buttons of offers whose time is up (no message is ever deleted)."""
     while True:
         try:
             now_ts = time.time()
             with lock:
                 due = [s for s in db["saved"] if not s.get("sent") and s["target"] <= now_ts]
-                to_delete = {mid for t, mid in deletions if t <= now_ts}
-                deletions[:] = [(t, mid) for t, mid in deletions if t > now_ts]
+                to_expire = {mid for t, mid in expiries if t <= now_ts}
+                expiries[:] = [(t, mid) for t, mid in expiries if t > now_ts]
             for s in due:
                 # queries saved before 27 Oct stored the bare name and were always shown with "@"
                 name = s["username"] if s.get("display") else f"@{s['username']}"
@@ -520,13 +507,15 @@ def housekeeping():
                     db["saved"] = [x for x in db["saved"] if not x.get("sent") or now_ts - x["target"] < 7 * 86400]
                     save_db()
                 print(f"📤 Forwarded saved query from @{s['username']}")
-            for mid in to_delete:
+            for mid in to_expire:
                 with lock:
-                    offers.pop(mid, None)
+                    was_open = offers.pop(mid, None) is not None
+                if not was_open:
+                    continue  # already answered; buttons already gone
                 try:
-                    bot.delete_message(CHAT_ID, mid)
+                    bot.edit_message_reply_markup(CHAT_ID, mid, reply_markup=None)
                 except Exception:
-                    pass  # already deleted
+                    pass
             remind_doc(get_current_ist())
             report_leavers(get_current_ist())
         except Exception as e:
