@@ -31,14 +31,14 @@ NSE_HOLIDAYS = [
 ]
 
 WINDOW_END_MINUTES = 15 * 60 + 30   # queries are taken 12:00 AM - 3:30 PM IST
-NOTE_LIFETIME = 60                  # (no longer used: the bot never deletes messages)
+NOTE_LIFETIME = 60                  # (no longer used: bot messages are never deleted)
 OFFER_LIFETIME = 10 * 60            # "forward at the next window?" buttons expire (message stays, buttons removed)
 
 # Weekly counts and saved queries live on a Railway volume so restarts don't reset them
 DB_FILE = "/app/data/query_bot_db.json" if os.path.isdir("/app/data") else "query_bot_db.json"
 lock = threading.Lock()
 offers = {}      # offer message id -> pending yes/no choice
-expiries = []    # (expire_at, message_id) of offers whose buttons are removed; messages are never deleted
+expiries = []    # (expire_at, message_id) of offers whose buttons are removed; bot messages are never deleted
 
 
 def load_db():
@@ -256,6 +256,10 @@ def forward_for_member(message):
     (even if they've used this week's), and counts as their query for the week. "/forward tao usdt" uses his words."""
     if not message.from_user or message.from_user.id != DOC_ID or message.chat.id != CHAT_ID:
         return
+    try:
+        bot.delete_message(CHAT_ID, message.message_id)  # only Doc's typed command; bot messages stay
+    except Exception:
+        pass
     asked = message.reply_to_message
     if (asked is None or asked.message_id == message.message_thread_id or not asked.from_user
             or asked.from_user.is_bot or asked.from_user.id == DOC_ID):
@@ -291,6 +295,10 @@ def send_saved_now(message):
         return
     if message.message_thread_id not in (QUERY_TOPIC, DISCUSSION_TOPIC):
         return
+    try:
+        bot.delete_message(CHAT_ID, message.message_id)  # only Doc's typed command; bot messages stay
+    except Exception:
+        pass
     with lock:
         due = [s for s in db["saved"] if not s.get("sent")]
     sent_n = 0
@@ -490,7 +498,7 @@ def remind_doc(now):
 
 
 def housekeeping():
-    """Every 20 s: forward saved queries that are due, and remove the buttons of offers whose time is up (no message is ever deleted)."""
+    """Every 20 s: forward saved queries that are due, and remove the buttons of offers whose time is up (no bot message is deleted)."""
     while True:
         try:
             now_ts = time.time()

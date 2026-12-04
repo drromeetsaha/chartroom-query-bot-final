@@ -1,4 +1,4 @@
-"""3 Dec: the bot never deletes a message. Stand-in bot and libraries, dummy token, temp folder; nothing is sent."""
+"""Bot messages are never deleted; only Doc's typed /forward and /now commands are. Stand-in bot and libraries, dummy token, temp folder; nothing is sent."""
 import os, subprocess, sys, tempfile
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE = "123456789:" + "A" * 35
@@ -22,7 +22,7 @@ import bot
 assert bot.DB_FILE == "query_bot_db.json"
 b = bot.bot
 src = open(bot.__file__).read()
-assert not re.search(r"delete_messages?\(", src), "source still calls delete_message(s)"
+assert re.findall(r"delete_messages?\(.*", src) == ["delete_message(CHAT_ID, message.message_id)  # only Doc's typed command; bot messages stay"] * 2
 assert not hasattr(bot, "deletions")
 b.send_message.return_value = NS(message_id=555)
 
@@ -31,10 +31,18 @@ def no_delete(label):
 
 msg = NS(from_user=NS(id=bot.DOC_ID, is_bot=False), chat=NS(id=bot.CHAT_ID), message_id=10,
          message_thread_id=bot.QUERY_TOPIC, text="/forward", reply_to_message=None)
-bot.forward_for_member(msg)
-bot.send_saved_now(msg)
+for command in (bot.forward_for_member, bot.send_saved_now):
+    b.reset_mock()
+    command(msg)
+    b.delete_message.assert_called_once_with(bot.CHAT_ID, 10)  # the typed command only
+    assert not b.delete_messages.called
+b.reset_mock()
+other = NS(**dict(vars(msg), from_user=NS(id=7, is_bot=False)))
+bot.forward_for_member(other)
+bot.send_saved_now(other)
+no_delete("someone else's /forward or /now")
 bot.doc_note(msg, "x")
-no_delete("forward/now/doc_note")
+no_delete("doc_note")
 assert bot.expiries == []
 
 bot.send_note(msg, "quota over")
