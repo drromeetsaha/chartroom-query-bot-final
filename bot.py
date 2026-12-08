@@ -810,12 +810,17 @@ def left_lately(message):
                  entries, f"🙏 {gone} left in the last {days} days:")
 
 
-@bot.message_handler(commands=['start'])
+def home_chat(message):
+    """/start and /stats answer only in the ChartRoom group and Doc's private chat; silent elsewhere."""
+    return message.chat.id in (CHAT_ID, DOC_ID)
+
+
+@bot.message_handler(commands=['start'], func=home_chat)
 def start(message):
     bot.reply_to(message, "🤖 ChartRoom Query Bot is active!")
 
 
-@bot.message_handler(commands=['stats'])
+@bot.message_handler(commands=['stats'], func=home_chat)
 def stats(message):
     week_start = week_start_of(get_current_ist())
     count = len([uid for uid, data in db["user_queries"].items() if data.get("week_start") == week_start])
