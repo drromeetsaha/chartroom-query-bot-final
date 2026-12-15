@@ -806,7 +806,16 @@ def left_lately(message):
         bot.reply_to(message, f"🙏 Nobody has left in the last {days} days.")
         return
     gone = sum(1 for e in entries if not e.get("back"))
-    send_leavers(lambda text, **options: bot.reply_to(message, text, **options),
+    def send(text, **options):
+        try:
+            bot.reply_to(message, text, **options)
+        except Exception as ex:
+            if getattr(ex, "error_code", None) is not None:
+                raise
+            time.sleep(2)  # connection dropped: Doc asked for this list, so try once more
+            bot.reply_to(message, text, **options)
+
+    send_leavers(send,
                  entries, f"🙏 {gone} left in the last {days} days:")
 
 
