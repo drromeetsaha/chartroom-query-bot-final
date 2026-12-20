@@ -14,6 +14,8 @@ for kind in ("message_handler", "callback_query_handler", "chat_member_handler")
 sys.modules.update(telebot=telebot, pytz=MagicMock())
 import bot
 bot.save_db = lambda: None
+from datetime import timezone, timedelta
+bot.IST = timezone(timedelta(hours=5, minutes=30))   # pytz is stubbed here
 now = time.time()
 def entry(name, text, uid, ago=3600):
     return {"user_id": uid, "name": name, "ts": now - ago, "tags": bot.stock_tags(text), "stocks": [s.upper() for s in bot.find_stocks(text)], "text": text}
