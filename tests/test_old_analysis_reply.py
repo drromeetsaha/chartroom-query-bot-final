@@ -20,7 +20,7 @@ def entry(name, text, uid, ago=3600):
 bot.db["forwarded"] = {"1": entry("@krish_001", "MCX", 1), "2": entry("Mohammad", "QUICKHEAL", 2), "3": entry("@Lamearust", "reliance", 3),
                        "4": entry("Other", "MCX view please", 4), "5": entry("Old", "MCX", 5, ago=5 * 86400)}
 def msg(text, old=None):
-    return NS(text=text, caption=None, entities=None, caption_entities=None, reply_to_message=(NS(text=old, caption=None, message_id=999999) if old is not None else None))
+    return NS(message_id=777, text=text, caption=None, entities=None, caption_entities=None, reply_to_message=(NS(text=old, caption=None, message_id=999999) if old is not None else None))
 old_view = "MCX might be doing a Cup n Handle breakout. It might extend to 4k also. But weekly can started forming..."
 # 1. plain-text old view, no #tag anywhere: both open MCX queries (not the 5-day-old one) are found
 assert sorted(bot.open_query_for([msg("As per our last analysis we had said that a cup and handle breakout might extend", old_view)])) == ["1", "4"]
@@ -37,6 +37,11 @@ bot.db["doc_heads"] = []
 bot.answer_done([msg("As per our last analysis we had said", old_view)])
 assert bot.answered(bot.db["forwarded"]["4"]), bot.db["doc_heads"]
 assert not bot.answered(bot.db["forwarded"]["3"])
+# 6. private summary: Doc's earlier answer on a stock is remembered and offered when the stock is asked again
+assert "MCX" in bot.db["doc_views"] or "mcx" in bot.db["doc_views"], bot.db.get("doc_views")
+note = bot.doc_summary("@newbie", "mcx view please")
+assert "you last answered here" in note and "t.me/c/" in note and "MCX" in note, note
+assert bot.doc_summary("@newbie", "reliance view") == ""
 print("old analysis reply test passed")
 '''
 with tempfile.TemporaryDirectory() as tmp:

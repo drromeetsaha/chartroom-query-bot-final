@@ -157,6 +157,41 @@ def remember_forward(sent, user_id, username, query_text=""):
         save_db()
 
 
+def post_link(message_id):
+    return f"https://t.me/c/{str(CHAT_ID).replace('-100', '', 1)}/{message_id}?thread={QUERY_TOPIC}"
+
+
+def record_doc_view(messages, head):
+    """Remembers where Doc last answered each stock here (90 days), for the private summary when someone asks about it again."""
+    try:
+        r = next((m.reply_to_message for m in messages if m.reply_to_message), None)
+        stocks = stock_words(head) or stock_words((r.text or r.caption or "") if r else "")
+        if not stocks:
+            return
+        with lock:
+            views = db.setdefault("doc_views", {})
+            for w in stocks:
+                views[w] = {"ts": time.time(), "id": messages[0].message_id, "head": head[:60]}
+            cut = time.time() - 90 * 86400
+            db["doc_views"] = {k: v for k, v in views.items() if v["ts"] > cut}
+            save_db()
+    except Exception as e:
+        print("could not record Doc's answer:", type(e).__name__)
+
+
+def doc_summary(username, query_text):
+    """Private note for Doc when a query is forwarded: what you last answered on that stock here, with a link. "" when nothing."""
+    views = db.get("doc_views", {})
+    lines = []
+    for s in find_stocks(query_text, fallback=False):
+        w = re.sub(r"[^a-z0-9]", "", s.lower())
+        v = next((x for k, x in views.items() if _same_stock(k, w)), None)
+        if v:
+            when = datetime.fromtimestamp(v["ts"], IST).strftime("%d %b")
+            lines.append(f"{s.upper()}: you last answered here on {when}\n{post_link(v['id'])}")
+    return (f"\U0001f4ce Query from {username}: {' '.join(query_text.split())[:80]}\n" + "\n".join(lines)) if lines else ""
+
+
 def forward_query(username, query_text, saved_at=None, user_id=None, photo=None, silent=None):
     text = f"📌 Query from {username}\n\n{query_text}".strip()
     if saved_at:
@@ -167,6 +202,12 @@ def forward_query(username, query_text, saved_at=None, user_id=None, photo=None,
     else:
         sent = bot.send_message(CHAT_ID, text, message_thread_id=QUERY_TOPIC, disable_notification=bool(saved_at) if silent is None else silent)
     if user_id:
+        try:
+            note = doc_summary(username, query_text)
+            if note:
+                bot.send_message(DOC_ID, note, disable_web_page_preview=True)
+        except Exception as exc:
+            print("Private summary for Doc failed:", type(exc).__name__)
         remember_forward(sent, user_id, username, query_text)
 
 
@@ -370,6 +411,7 @@ def answer_done(messages):
             db["doc_heads"][-1][1] = (db["doc_heads"][-1][1] + " " + extra).strip()
     key = next((str(m.reply_to_message.message_id) for m in messages
                 if m.reply_to_message and str(m.reply_to_message.message_id) in db["forwarded"]), None)
+    record_doc_view(messages, head)
     keys = [key] if key else open_query_for(messages)
     for k in keys:
         tag_member(k, messages)
