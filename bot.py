@@ -36,7 +36,7 @@ WINDOW_END_MINUTES = 15 * 60 + 30   # queries are taken 12:00 AM - 3:30 PM IST
 NOTE_LIFETIME = 60                  # (no longer used: bot messages are never deleted)
 OFFER_LIFETIME = 10 * 60            # "forward at the next window?" buttons expire (message stays, buttons removed)
 
-# Monthly counts and saved queries live on a Railway volume so restarts don't reset them
+# Weekly counts and saved queries live on a Railway volume so restarts don't reset them
 DB_FILE = "/app/data/query_bot_db.json" if os.path.isdir("/app/data") else "query_bot_db.json"
 lock = threading.Lock()
 offers = {}      # offer message id -> pending yes/no choice
@@ -85,43 +85,41 @@ def next_window_start(now):
     return IST.localize(datetime(d.year, d.month, d.day, 0, 0))
 
 
-LIMIT = 3
+def week_start_of(dt):
+    """Monday of dt's week as YYYY-MM-DD."""
+    return (dt.date() - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")
 
 
-def month_of(target):
-    return target.astimezone(IST).strftime("%Y-%m")
+def has_query_in_week(user_id, week_start):
+    data = db["user_queries"].get(str(user_id), {})
+    return data.get("week_start") == week_start and data.get("week_count", 0) >= 1
 
 
-def charges(uid, month):
-    """Caller holds lock. Keep separate months for advance bookings."""
-    data = db["user_queries"].setdefault(str(uid), {})
-    if "months" not in data:
-        months = {}
-        remaining = data.get("week_count", 0)
-        monday = datetime.strptime(data["week_start"], "%Y-%m-%d").date() if remaining else None
-        # Saved targets survive some weekly counter replacements. Count each
-        # once, subtracting any overlap with the retained weekly total.
-        for item in db["saved"]:
-            if item["user_id"] == uid:
-                day = datetime.fromtimestamp(item["target"], IST).date()
-                months.setdefault(day.strftime("%Y-%m"), []).append(None)
-                if remaining and 0 <= (day - monday).days < 7:
-                    remaining -= 1
-        if remaining:
-            months.setdefault(data["week_start"][:7], []).extend([None] * remaining)
-        data["months"] = months
-    return data["months"].setdefault(month, [])
+def record_query(user_id, week_start):
+    data = db["user_queries"].setdefault(str(user_id), {})
+    if data.get("week_start") != week_start:
+        data["week_start"] = week_start
+        data["week_count"] = 0
+    data["week_count"] = data.get("week_count", 0) + 1
+    save_db()
 
 
-def already_charged(uid, origin):
-    return any(origin in ids for ids in db["user_queries"][str(uid)]["months"].values())
+def asked_in_week(user_id, week_start):
+    """What the member asked in that week's forwarded queries, for the limit note: "LTF", "LTF and TCS"."""
+    names = []
+    for e in sorted(db["forwarded"].values(), key=lambda e: e["ts"]):
+        if e["user_id"] != user_id or week_start_of(datetime.fromtimestamp(e["ts"], IST)) != week_start:
+            continue
+        what = e.get("stocks") or [t.upper() for t in _words(e.get("tags", ""))] or ([e["text"]] if e.get("text") else [])
+        names += [w for w in what if w not in names]
+    return " and ".join(names[:3])
 
 
-def quota_note(month, count):
-    start = datetime.strptime(month, "%Y-%m")
-    reset = (start + timedelta(days=32)).strftime("1 %b %Y")
-    return (f"3 queries per month. {max(0, LIMIT-count)} left for {start:%b}. "
-            f"Resets {reset} at midnight IST.")
+def used_note(user_id, week_start, which="this week's"):
+    asked = asked_in_week(user_id, week_start)
+    if asked:
+        return f"🙏 Sorry, {which} query has already been used for {asked}."
+    return f"🙏 Sorry, you've already used {which} query."
 
 
 def when_text(target, now):
@@ -169,11 +167,7 @@ def forward_query(username, query_text, saved_at=None, user_id=None, photo=None,
     else:
         sent = bot.send_message(CHAT_ID, text, message_thread_id=QUERY_TOPIC, disable_notification=bool(saved_at) if silent is None else silent)
     if user_id:
-        try:
-            remember_forward(sent, user_id, username, query_text)
-        except Exception as exc:
-            # Telegram already accepted it. Do not refund or retry delivery.
-            print("Forward bookkeeping failed:", type(exc).__name__)
+        remember_forward(sent, user_id, username, query_text)
 
 
 # "#query" used as advice, not as a query: "Pls use #query stock name", "Try #query mcx", "#query krke dalo"
@@ -210,33 +204,32 @@ def handle_query(message):
 
     open_now = in_query_window(now)
     target = now if open_now else next_window_start(now)
-    month = month_of(target)
-    origin = message.message_id  # Discussion is a single chat.
+    week = week_start_of(target)
+
+    with lock:
+        saved = next((s for s in db["saved"] if s["user_id"] == user_id and not s.get("sent")
+                      and s["target"] > now.timestamp()), None)
+        used_week = has_query_in_week(user_id, week)
+
     try:
-        with lock:
-            rows = charges(user_id, month)
-            if already_charged(user_id, origin):
-                return
-            count = len(rows)
-            if open_now and count < LIMIT:
-                rows.append(origin)
-                try:
-                    save_db()
-                except Exception:
-                    rows.remove(origin)
-                    raise
-        if count >= LIMIT:
-            send_note(message, "🙏 Sorry, your limit is reached. " + quota_note(month, count))
-            print(f"⚠️ Monthly limit reached for {username}")
+        if saved:
+            what = " ".join(saved["text"].split())
+            what = (what[:30].rstrip() + "…") if len(what) > 30 else what
+            day = datetime.fromtimestamp(saved["target"], IST)
+            day = f"tomorrow ({day.strftime('%A')})" if day.date() == now.date() + timedelta(days=1) else day.strftime("%A")
+            send_note(message, f"🙏 You've already saved one query ({what}) for {day}. "
+                               f"As it's 1 query per week, this one can't be added, sorry. Thank you for understanding!")
+            return
+        if used_week:
+            send_note(message, used_note(user_id, week) + " Your next one opens on Monday.\n"
+                               "Meanwhile, #view stockname shows Doc's latest views. Thank you for understanding!")
+            print(f"⚠️ Weekly limit reached for {username}")
             return
         if open_now:
-            try:
-                forward_query(username, query_text, user_id=user_id)
-            except Exception:
-                with lock:
-                    rows.remove(origin)
-                    save_db()
-                raise
+            forward_query(username, query_text, user_id=user_id)
+            # Record only after a successful forward, so a failed send doesn't use up the weekly query
+            with lock:
+                record_query(user_id, week)
             print(f"✅ Forwarded query: {query_text[:50]}...")
             return
 
@@ -246,10 +239,10 @@ def handle_query(message):
         markup = types.InlineKeyboardMarkup()
         markup.row(types.InlineKeyboardButton("✅ Yes, forward it", callback_data="qsave"),
                    types.InlineKeyboardButton("No, thanks", callback_data="qskip"))
-        offer = send_note(message, f"🙏 {reason} {quota_note(month, count)} Shall I forward this query to Doc at {when_text(target, now)}?",
+        offer = send_note(message, f"🙏 {reason} Shall I forward this query to Doc at {when_text(target, now)}?",
                           lifetime=OFFER_LIFETIME, markup=markup)
         with lock:
-            offers[offer.message_id] = {"origin": origin, "user_id": user_id, "username": username, "text": query_text,
+            offers[offer.message_id] = {"user_id": user_id, "username": username, "text": query_text,
                                         "target": target.timestamp(), "asked": now.strftime("%d %b, %I:%M %p")}
         print(f"🕒 Outside window - offered to save query from {username}")
     except Exception as e:
@@ -262,7 +255,7 @@ DOC_FORWARD_STRIP = re.compile(r"@romeetsaha\b|#query\b", re.I)
 @bot.message_handler(commands=["forward"])
 def forward_for_member(message):
     """Doc replies /forward to a member's message: it goes to the Query topic as that member's query, with no limit
-    (even if they've used this month's), and counts as their query for the month. "/forward tao usdt" uses his words."""
+    (even if they've used this week's), and counts as their query for the week. "/forward tao usdt" uses his words."""
     if not message.from_user or message.from_user.id != DOC_ID or message.chat.id != CHAT_ID:
         return
     try:
@@ -286,8 +279,7 @@ def forward_for_member(message):
     try:
         forward_query(username, query_text, user_id=user_id, photo=photo)
         with lock:
-            charges(user_id, month_of(get_current_ist())).append(None)
-            save_db()
+            record_query(user_id, week_start_of(get_current_ist()))
         bot.send_message(CHAT_ID, "✅ Doc has forwarded your query to the Query topic 🙏",
                          message_thread_id=message.message_thread_id, reply_to_message_id=asked.message_id)
         print(f"📨 Doc forwarded a query from {username}")
@@ -300,7 +292,7 @@ def forward_for_member(message):
 def send_saved_now(message):
     """Doc (15 Nov): /now in the Query or Discussion topic sends every saved query to the Query topic straight away
     (instead of waiting for 12:00 AM), so he can answer them in his spare evenings and weekends. They were already
-    counted in the member's monthly quota when saved, so nothing changes in the quota. Doc only; others are ignored."""
+    counted in the member's weekly query when saved, so nothing changes in the quota. Doc only; others are ignored."""
     if not message.from_user or message.from_user.id != DOC_ID or message.chat.id != CHAT_ID:
         return
     if message.message_thread_id not in (QUERY_TOPIC, DISCUSSION_TOPIC):
@@ -443,34 +435,24 @@ def handle_offer_choice(call):
         bot.answer_callback_query(call.id, "🙏 Sorry, only the member who asked can choose this one.")
         return
     with lock:
-        if offers.pop(offer_id, None) is None:
-            return
+        offers.pop(offer_id, None)
     try:
         if call.data == "qskip":
             bot.answer_callback_query(call.id, "👍 No problem.")
             bot.edit_message_text("👍 No problem, thank you 🙏", CHAT_ID, offer_id, reply_markup=None)
             return
         target = datetime.fromtimestamp(offer["target"], IST)
-        month = month_of(target)
-        uid = offer["user_id"]
-        origin = offer["origin"]
+        week = week_start_of(target)
         with lock:
-            rows = charges(uid, month)
-            if already_charged(uid, origin):
-                text = "🙏 Thank you, already counted. " + quota_note(month, len(rows))
-            elif len(rows) >= LIMIT:
-                text = "🙏 Sorry, this cannot be saved. " + quota_note(month, len(rows))
+            if has_query_in_week(offer["user_id"], week):
+                text = (used_note(offer["user_id"], week, "that week's").rstrip(".")
+                        + ", so this one can't be saved. Thank you for understanding!")
             else:
-                rows.append(origin)
+                record_query(offer["user_id"], week)
                 db["saved"].append({"user_id": offer["user_id"], "username": offer["username"], "display": True, "text": offer["text"],
                                     "target": offer["target"], "asked": offer["asked"], "sent": False})
-                try:
-                    save_db()
-                except Exception:
-                    db["saved"].pop()
-                    rows.remove(origin)
-                    raise
-                text = f"✅ Done! Your query will be forwarded to Doc at {when_text(target, get_current_ist())}. {quota_note(month, len(rows))} Thank you 🙏"
+                save_db()
+                text = f"✅ Done! Your query will be forwarded to Doc at {when_text(target, get_current_ist())}. Thank you 🙏"
         bot.answer_callback_query(call.id)
         bot.edit_message_text(text, CHAT_ID, offer_id, reply_markup=None)
         print(f"💾 Query from {offer['username']}: {text}")
@@ -851,12 +833,10 @@ def start(message):
 
 @bot.message_handler(commands=['stats'], func=home_chat)
 def stats(message):
-    month = month_of(get_current_ist())
-    with lock:
-        count = sum(len(charges(int(uid), month)) for uid in db["user_queries"])
-        pending = sum(not s.get("sent") for s in db["saved"])
-        mine = len(charges(message.from_user.id, month))
-    bot.reply_to(message, f"📊 Queries this month: {count}\n💾 Saved: {pending}\nYour quota: {quota_note(month, mine)}")
+    week_start = week_start_of(get_current_ist())
+    count = len([uid for uid, data in db["user_queries"].items() if data.get("week_start") == week_start])
+    pending = len([s for s in db["saved"] if not s.get("sent")])
+    bot.reply_to(message, f"📊 Queries this week: {count}\n💾 Saved for the next window: {pending}")
 
 
 def main():
@@ -865,7 +845,7 @@ def main():
     print(f"Discussion Topic: {DISCUSSION_TOPIC}")
     print(f"Query Topic: {QUERY_TOPIC}")
     print(f"Query Window: 12:00 AM to 3:30 PM IST")
-    print(f"Limit: 3 queries per person per month (resets on the 1st at midnight IST)")
+    print(f"Limit: 1 query per person per week (resets Monday)")
     print(f"Market Days Only (Mon-Fri, excluding NSE holidays); late queries can be saved for the next window")
     print(f"DB file: {DB_FILE} ({len(db['user_queries'])} members, {len([s for s in db['saved'] if not s.get('sent')])} saved queries)")
     print("="*60)
