@@ -179,17 +179,33 @@ def record_doc_view(messages, head):
         print("could not record Doc's answer:", type(e).__name__)
 
 
-def doc_summary(username, query_text):
-    """Private note for Doc when a query is forwarded: what you last answered on that stock here, with a link. "" when nothing."""
+def doc_summary(username, query_text, user_id=None, query_link=None):
+    """Private packet for Doc (never posted in the group) when a query is forwarded: the member's query, what he last answered
+    on that stock here (date, first line, link), the link to the forwarded chart query, and an earlier open query of the same
+    member on the stock (last 3 days, not yet tagged). "" when he never answered the stock."""
     views = db.get("doc_views", {})
     lines = []
     for s in find_stocks(query_text, fallback=False):
         w = re.sub(r"[^a-z0-9]", "", s.lower())
         v = next((x for k, x in views.items() if _same_stock(k, w)), None)
-        if v:
-            when = datetime.fromtimestamp(v["ts"], IST).strftime("%d %b")
-            lines.append(f"{s.upper()}: you last answered here on {when}\n{post_link(v['id'])}")
-    return (f"\U0001f4ce Query from {username}: {' '.join(query_text.split())[:80]}\n" + "\n".join(lines)) if lines else ""
+        if not v:
+            continue
+        when = datetime.fromtimestamp(v["ts"], IST).strftime("%d %b")
+        first = " ".join((v.get("head") or "").split())[:60]
+        lines.append(f"{s.upper()}: you last answered here on {when}" + (f': "{first}"' if first else "") + "\n" + post_link(v["id"]))
+        if user_id is not None:
+            cut = time.time() - 3 * 86400
+            for e in db.get("forwarded", {}).values():
+                if (e.get("user_id") == user_id and not e.get("tagged") and e.get("ts", 0) > cut
+                        and any(_same_stock(re.sub(r"[^a-z0-9]", "", x.lower()), w) for x in e.get("stocks", []))):
+                    lines.append(f"They also have an earlier open query on {s.upper()}: {e.get('text', '')}")
+                    break
+    if not lines:
+        return ""
+    top = f"\U0001f4ce Query from {username}: {' '.join(query_text.split())[:200]}\n"
+    if query_link:
+        top += f"Chart query: {query_link}\n"
+    return top + "\n".join(lines)
 
 
 def forward_query(username, query_text, saved_at=None, user_id=None, photo=None, silent=None):
@@ -203,7 +219,7 @@ def forward_query(username, query_text, saved_at=None, user_id=None, photo=None,
         sent = bot.send_message(CHAT_ID, text, message_thread_id=QUERY_TOPIC, disable_notification=bool(saved_at) if silent is None else silent)
     if user_id:
         try:
-            note = doc_summary(username, query_text)
+            note = doc_summary(username, query_text, user_id=user_id, query_link=post_link(sent.message_id) if photo else None)
             if note:
                 bot.send_message(DOC_ID, note, disable_web_page_preview=True)
         except Exception as exc:
