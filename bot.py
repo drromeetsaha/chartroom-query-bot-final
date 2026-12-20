@@ -364,27 +364,46 @@ def answer_done(messages):
     with lock:  # Doc's answers of the last 3 days, for the 3:30 PM check
         db.setdefault("doc_heads", []).append([time.time(), head.lower()])
         db["doc_heads"] = [h for h in db["doc_heads"] if h[0] > time.time() - 3 * 86400]
+        r = next((m.reply_to_message for m in messages if m.reply_to_message), None)
+        if r is not None and not _words(head):  # he replied under his old analysis: its stock counts as named
+            extra = " ".join("#" + w for w in stock_words(r.text or r.caption or ""))
+            db["doc_heads"][-1][1] = (db["doc_heads"][-1][1] + " " + extra).strip()
     key = next((str(m.reply_to_message.message_id) for m in messages
                 if m.reply_to_message and str(m.reply_to_message.message_id) in db["forwarded"]), None)
-    if key is None:
-        key = open_query_for(messages)
-    if key:
-        tag_member(key, messages)
+    keys = [key] if key else open_query_for(messages)
+    for k in keys:
+        tag_member(k, messages)
 
 
 def _words(text):
     return {w.lower() for w in re.findall(r"#(\w+)", text or "")}
 
 
+def _plain(sym):
+    return re.sub(r"[^a-z0-9]", "", (sym or "").lower())
+
+
+def stock_words(text):
+    """Stocks a post is about: its first line's "#Tags" plus any stock NAMED anywhere in it. Doc's older views are plain text
+    ("MCX might be doing a Cup n Handle..."), not "#Mcx", so the tags alone never matched the member's query (20 Dec 2026)."""
+    first = (text or "").strip().split("\n")[0]
+    return _words(first) | {_plain(s) for s in find_stocks(text or "", limit=5, fallback=False) if _plain(s)}
+
+
+def _same_stock(a, b):
+    return a == b or len(min(a, b, key=len)) >= 4 and (a.startswith(b) or b.startswith(a))
+
+
 def open_query_for(messages):
     """Doc answered by replying to his old analysis, or without a reply ("#Groww Akash As per our last analysis...").
-    The open query (last 3 days, not yet tagged) whose stock tag or member name his first line names."""
+    The open queries (last 3 days, not yet tagged) whose member name his first line names, else whose stock matches the stock he
+    names or the stock of the old post he replied under. Several members asking about the same stock are all tagged. -> list of keys."""
     text = next((m.text or m.caption for m in messages if m.text or m.caption), "") or ""
     head = text.strip().split("\n")[0][:120].lower()
-    stocks = _words(head)
-    if not stocks:  # no "#Stock" of his own: take it from the old analysis he replied under
+    stocks = stock_words(head)
+    if not stocks:  # no stock of his own: take it from the old analysis he replied under (its whole text, not just its #tags)
         r = next((m.reply_to_message for m in messages if m.reply_to_message), None)
-        stocks = _words(((r.text or r.caption or "") if r else "").split("\n")[0])
+        stocks = stock_words((r.text or r.caption or "") if r else "")
     cut = time.time() - 3 * 86400
     by_name, by_stock = [], []
     for key, e in db["forwarded"].items():
@@ -393,11 +412,10 @@ def open_query_for(messages):
         name = e["name"].lstrip("@").lower()
         if len(name) >= 3 and re.search(r"(?<!\w)@?" + re.escape(name) + r"(?!\w)", head):
             by_name.append(key)
-        elif any(a == b or len(min(a, b, key=len)) >= 4 and (a.startswith(b) or b.startswith(a))
-                 for a in _words(e.get("tags", "")) for b in stocks):
+        elif any(_same_stock(a, b) for a in (_words(e.get("tags", "")) | {_plain(x) for x in e.get("stocks", [])}) for b in stocks if a and b):
             by_stock.append(key)  # "#Bajajhind" and a query tagged "#Bajajhindustansugar"
     found = by_name if by_name else by_stock
-    return found[0] if len(found) == 1 else None
+    return found[:5]
 
 
 def tag_member(key, messages):

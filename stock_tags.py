@@ -48,7 +48,7 @@ ALIAS, STRICT, NOT_STOCKS = _load()  # NOT_STOCKS: member names that are also NS
 _MULTI = sorted((a for a in ALIAS if " " in a), key=len, reverse=True)
 
 
-def find_stocks(text, limit=3):
+def find_stocks(text, limit=3, fallback=True):
     """Symbols named in a query, in order. Falls back to the query's first word when nothing is recognised."""
     caps = {w.lower() for w in re.findall(r"\b[A-Z][A-Z0-9&]+\b", text or "")}  # "SAIL", "TCS": written as a ticker
     t = re.sub(r"@\w+", " ", (text or "").lower())
@@ -74,7 +74,7 @@ def find_stocks(text, limit=3):
     for _, sym in sorted(hits):
         if sym not in found:
             found.append(sym)
-    if not found:
+    if not found and fallback:
         # the member's own word for it ("botz", "rblx"), but only if it is the query's first word: a later word
         # is usually not a name at all ("BT.A again as seeing..." -> "again"), and no tag is better than a wrong one
         first = next((w for w in words if w not in SKIP), "")
