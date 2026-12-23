@@ -20,11 +20,11 @@ now = time.time()
 def entry(name, text, uid, ago=3600):
     return {"user_id": uid, "name": name, "ts": now - ago, "tags": bot.stock_tags(text), "stocks": [s.upper() for s in bot.find_stocks(text)], "text": text}
 bot.db["forwarded"] = {"1": entry("@krish_001", "MCX", 1), "2": entry("Mohammad", "QUICKHEAL", 2), "3": entry("@Lamearust", "reliance", 3),
-                       "4": entry("Other", "MCX view please", 4), "5": entry("Old", "MCX", 5, ago=5 * 86400)}
+                       "4": entry("Other", "MCX view please", 4), "5": entry("Old", "MCX", 5, ago=9 * 86400)}
 def msg(text, old=None):
     return NS(message_id=777, text=text, caption=None, entities=None, caption_entities=None, reply_to_message=(NS(text=old, caption=None, message_id=999999) if old is not None else None))
 old_view = "MCX might be doing a Cup n Handle breakout. It might extend to 4k also. But weekly can started forming..."
-# 1. plain-text old view, no #tag anywhere: both open MCX queries (not the 5-day-old one) are found
+# 1. plain-text old view, no #tag anywhere: both open MCX queries (not the 9-day-old one) are found
 assert sorted(bot.open_query_for([msg("As per our last analysis we had said that a cup and handle breakout might extend", old_view)])) == ["1", "4"]
 # 2. Doc names the stock himself in the first line
 assert bot.open_query_for([msg("#Quickheal Mohammad as per last analysis")]) == ["2"]
@@ -44,6 +44,32 @@ assert "MCX" in bot.db["doc_views"] or "mcx" in bot.db["doc_views"], bot.db.get(
 note = bot.doc_summary("@newbie", "mcx view please")
 assert "you last answered here" in note and "t.me/c/" in note and "MCX" in note, note
 assert bot.doc_summary("@newbie", "reliance view") == ""
+# 7. 23 Dec: an editorial hashtag, a lower-case ticker in the old post, and a stock on the second line are all found
+def fresh():
+    bot.db["forwarded"] = {"1": entry("@krish_001", "MCX", 1, ago=5 * 86400), "3": entry("@Lamearust", "reliance", 3), "6": entry("@bz", "BOTZ", 6)}
+fresh()
+assert bot.open_query_for([msg("#Update", "view on mcx")]) == ["1"]
+assert bot.open_query_for([msg("Hold", "view on botz from here")]) == ["6"]
+assert bot.open_query_for([msg("Hold\nMCX still fine")]) == ["1"]
+assert bot.open_query_for([msg("Hold\nMCX and reliance both fine")]) == []          # two stocks in passing: no guess
+assert bot.open_query_for([msg("#Reliance @krish_001 update")]) == ["1"]             # the member named: their query
+# 8. a bare-chart query gets the stock from Doc's answer; a failed send leaves it to be tagged again
+sent = []
+def ok(chat, text, **k):
+    sent.append(text)
+def down(*a, **k):
+    raise OSError("down")
+bot.time.sleep = lambda s: None
+bot.db["forwarded"] = {"9": dict(entry("@pic", "x", 9), tags="", stocks=[])}
+bot.bot.send_message = down
+bot.tag_member("9", [msg("MCX looks good above resistance")])
+assert not bot.db["forwarded"]["9"]["tagged"]
+bot.bot.send_message = ok
+bot.tag_member("9", [msg("MCX looks good above resistance")])
+assert bot.db["forwarded"]["9"]["tagged"] and sent and sent[0].startswith("#Mcx "), sent
+bot.db["forwarded"] = {"9": dict(entry("@pic", "x", 9), tags="", stocks=[])}; sent.clear()
+bot.tag_member("9", [msg("Looks fine", "earlier view on TATASTEEL, support 120")])
+assert sent[0].startswith("#Tatasteel "), sent
 print("old analysis reply test passed")
 '''
 with tempfile.TemporaryDirectory() as tmp:

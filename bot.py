@@ -11,7 +11,7 @@ import telebot
 from telebot import types
 from datetime import datetime, timedelta
 import pytz
-from stock_tags import tags as stock_tags, find_stocks
+from stock_tags import tags as stock_tags, find_stocks, SKIP
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]  # set in Railway Variables
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -452,28 +452,67 @@ def _same_stock(a, b):
     return a == b or len(min(a, b, key=len)) >= 4 and (a.startswith(b) or b.startswith(a))
 
 
+def _query_stocks(e):
+    return _words(e.get("tags", "")) | {_plain(x) for x in e.get("stocks", [])}
+
+
+def _matching(entries, stocks):
+    return [k for k, e in entries if any(_same_stock(a, b) for a in _query_stocks(e) for b in stocks if a and b)]
+
+
+# an unknown first word can be stored as a query's "stock" ("can you ..."): these never count as naming it
+_ORDINARY = {"can", "what", "this", "that", "now", "need", "stock", "level", "stuck", "how", "will", "from", "one", "new", "any",
+             "are", "not", "has", "have", "its", "with", "should", "may", "analysis", "price", "support", "resistance", "last"}
+
+
+def _named_exactly(entries, text):
+    """Open queries whose own symbol is written as a word in the text, in any case ("view on mcx"). Exact words only."""
+    words = {w for w in re.findall(r"[a-z0-9&]+", (text or "").lower()) if len(w) >= 3 and w not in SKIP and w not in _ORDINARY}
+    return [k for k, e in entries if _query_stocks(e) & words]
+
+
+def _parent_text(messages):
+    r = next((m.reply_to_message for m in messages if m.reply_to_message), None)
+    return (r.text or r.caption or "") if r else ""
+
+
 def open_query_for(messages):
     """Doc answered by replying to his old analysis, or without a reply ("#Groww Akash As per our last analysis...").
-    The open queries (last 3 days, not yet tagged) whose member name his first line names, else whose stock matches the stock he
-    names or the stock of the old post he replied under. Several members asking about the same stock are all tagged. -> list of keys."""
-    text = next((m.text or m.caption for m in messages if m.text or m.caption), "") or ""
+    The open queries (last 7 days, not yet tagged) that his post is about. Tried in this order, stopping at the first that finds any:
+    a member named in his first line; a stock in his first line; the old post he replied under (also when his own heading is only
+    "#Update"); the rest of his post, only when it points to one stock. Several members asking about one stock are all tagged."""
+    text = "\n".join(m.text or m.caption for m in messages if m.text or m.caption)
     head = text.strip().split("\n")[0][:120].lower()
     stocks = stock_words(head)
-    if not stocks:  # no stock of his own: take it from the old analysis he replied under (its whole text, not just its #tags)
-        r = next((m.reply_to_message for m in messages if m.reply_to_message), None)
-        stocks = stock_words((r.text or r.caption or "") if r else "")
-    cut = time.time() - 3 * 86400
-    by_name, by_stock = [], []
-    for key, e in db["forwarded"].items():
-        if e.get("tagged") or e["ts"] < cut:
-            continue
+    cut = time.time() - 7 * 86400
+    entries = [(k, e) for k, e in db["forwarded"].items() if not e.get("tagged") and e["ts"] >= cut]
+    by_name = []
+    for key, e in entries:
         name = e["name"].lstrip("@").lower()
         if len(name) >= 3 and re.search(r"(?<!\w)@?" + re.escape(name) + r"(?!\w)", head):
-            by_name.append(key)
-        elif any(_same_stock(a, b) for a in (_words(e.get("tags", "")) | {_plain(x) for x in e.get("stocks", [])}) for b in stocks if a and b):
-            by_stock.append(key)  # "#Bajajhind" and a query tagged "#Bajajhindustansugar"
-    found = by_name if by_name else by_stock
+            by_name.append((key, e))
+    if by_name:  # "#Mcx Amit": of Amit's open queries, the MCX one only
+        return (_matching(by_name, stocks) or [k for k, _ in by_name])[:5]
+    found = _matching(entries, stocks) or _named_exactly(entries, head)
+    parent = _parent_text(messages)
+    if not found and parent:
+        found = _matching(entries, stock_words(parent)) or _named_exactly(entries, parent)
+    if not found:
+        found = sorted(set(_matching(entries, stock_words(text))) | set(_named_exactly(entries, text)))
+        if len({frozenset(_query_stocks(db["forwarded"][k])) for k in found}) > 1:
+            found = []  # two different stocks mentioned in passing: tagging either would be a guess
     return found[:5]
+
+
+def answer_tag(messages):
+    """'#Mcx' from Doc's answer, else from the old analysis he replied under, for a query that named no stock (a bare chart)."""
+    for text in ("\n".join(m.text or m.caption for m in messages if m.text or m.caption), _parent_text(messages)):
+        found = find_stocks(text, limit=2, fallback=False)
+        if len(found) == 1:
+            return "#" + _plain(found[0]).capitalize()
+        if found:
+            break  # more than one: no tag is better than a wrong one
+    return ""
 
 
 def tag_member(key, messages):
@@ -481,22 +520,29 @@ def tag_member(key, messages):
         entry = db["forwarded"].get(key)
         if not entry or entry.get("tagged") or not messages:
             return  # tagged once per query, even if Doc answers in several messages
-        entry["tagged"] = True
+        entry["tagged"] = True  # claimed now so a second message does not tag twice; released below if Telegram refuses
         save_db()
     for message in messages:
         answer = (message.text or message.caption or "").lower()
-        if entry["name"].startswith("@") and entry["name"].lower() in answer:
+        if entry["name"].startswith("@") and re.search(re.escape(entry["name"].lower()) + r"(?!\w)", answer):
             return  # Doc already tagged them
         for e in (message.entities or message.caption_entities or []):
             if e.type == "text_mention" and e.user and e.user.id == entry["user_id"]:
                 return
-    try:
-        head = (entry.get("tags", "") + " " + mention(entry)).strip()  # "#Kpittech @amitdelta19", Doc's own style
-        bot.send_message(CHAT_ID, f"{head} \U0001f64f Doc has answered your query \U0001f446",
-                         message_thread_id=QUERY_TOPIC, reply_to_message_id=messages[0].message_id, parse_mode="HTML")
-        print(f"🔔 Tagged {entry['name']} under Doc's answer")
-    except Exception as e:
-        print(f"❌ Could not tag under Doc's answer: {e}")
+    head = ((entry.get("tags") or answer_tag(messages)) + " " + mention(entry)).strip()  # "#Kpittech @amitdelta19", Doc's own style
+    for attempt in (1, 2):
+        try:
+            bot.send_message(CHAT_ID, f"{head} \U0001f64f Doc has answered your query \U0001f446",
+                             message_thread_id=QUERY_TOPIC, reply_to_message_id=messages[0].message_id, parse_mode="HTML")
+            print(f"🔔 Tagged {entry['name']} under Doc's answer")
+            return
+        except Exception as e:
+            print(f"❌ Could not tag under Doc's answer: {type(e).__name__}")
+            if attempt == 1:
+                time.sleep(3)
+    with lock:
+        entry["tagged"] = False  # not delivered: his next message on it tries again
+        save_db()
 
 
 @bot.callback_query_handler(func=lambda call: call.data in ("qsave", "qskip"))
