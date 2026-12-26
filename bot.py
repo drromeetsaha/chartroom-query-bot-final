@@ -650,6 +650,7 @@ def housekeeping():
                     pass
             remind_doc(get_current_ist())
             report_leavers(get_current_ist())
+            note_leavers(get_current_ist())
         except Exception as e:
             print(f"❌ Housekeeping error: {e}")
         time.sleep(20)
@@ -903,6 +904,7 @@ def report_leavers(now):
         new = [e for e in db.get("left", []) if not e.get("reported")]
         for e in new:
             e["reported"] = today
+        new = [e for e in new if not e.get("done")]  # ticked "Done" on a note: not listed again
         save_db()
     if not new:
         return
@@ -920,14 +922,125 @@ def report_leavers(now):
         print(f"⚠️ {len(lost)} leaver entries not delivered; they stay for tomorrow's list")
 
 
+# A short note by itself when a plan has ended and the member has left (Doc, 26 Dec), with a "Done" tick each.
+NOTE_HOURS = (9, 21)     # daytime only, IST
+NOTE_GAP = 60 * 60       # at most one note an hour
+NOTE_SETTLE = 5 * 60     # wait a little, so removals made together arrive in one note
+NOTE_MAX_AGE = 86400     # older leavers are on the 4:45 PM list and /left already
+NOTE_PEOPLE = 10         # per message
+
+
+def note_pages(entries):
+    """-> [(entries, text, rows of buttons as (label, url or None, callback data or None))]."""
+    pages, chunk, rows = [], [], []
+    for e in entries:
+        try:
+            button = leaver_button(e)
+        except Exception as ex:
+            print(f"⚠️ Could not build a leaver button: {type(ex).__name__}")
+            button = None
+        done = f"ldone:{e['user_id']}"
+        if button:
+            row = [(button[0], button[1], None), ("✅ Done", None, done)]
+        else:
+            row = [(f"✅ Done: {e['username'] or e['name'] or 'a member'}"[:MAX_LABEL], None, done)]
+        more = [(label, url or data) for r in rows + [row] for label, url, data in r]
+        if chunk and (len(chunk) >= NOTE_PEOPLE or markup_size(more) > MAX_MARKUP_BYTES):
+            pages.append((chunk, rows))
+            chunk, rows = [], []
+        chunk.append(e)
+        rows.append(row)
+    pages.append((chunk, rows))
+    return [(c, "\n".join([f"\U0001f64f Doc, {'a plan has' if len(c) == 1 else 'these plans have'} ended and "
+                           f"{'the member has' if len(c) == 1 else 'the members have'} left:"]
+                          + [leaver_line(e) for e in c]
+                          + ["\n✉️ opens their chat with the message typed; you press send. Tap ✅ when done."]), r)
+            for c, r in pages]
+
+
+def note_markup(rows):
+    markup = types.InlineKeyboardMarkup()
+    for row in rows:
+        markup.row(*[types.InlineKeyboardButton(label, url=url) if url else
+                     types.InlineKeyboardButton(label, callback_data=data) for label, url, data in row])
+    return markup
+
+
+def note_leavers(now):
+    """Daytime, at most hourly: the members whose plan ended and who left, not yet noted or ticked."""
+    if not NOTE_HOURS[0] <= now.hour < NOTE_HOURS[1]:
+        return
+    at = time.time()
+    with lock:
+        if at - db.get("note_sent_at", 0) < NOTE_GAP:
+            return
+        pending = [e for e in db.get("left", []) if e["how"] == "plan ended" and at - e["ts"] < NOTE_MAX_AGE
+                   and not (e.get("back") or e.get("done") or e.get("noted"))]
+        if not pending or at - min(e["ts"] for e in pending) < NOTE_SETTLE:
+            return
+        for e in pending:
+            e["noted"] = at
+        db["note_sent_at"] = at
+        save_db()
+    people = list({e["user_id"]: e for e in pending}.values())
+    send = lambda text, **options: bot.send_message(DOC_ID, text, **options)
+    lost, copy_needed = [], False
+    for n, (chunk, text, rows) in enumerate(note_pages(people)):
+        if n:
+            time.sleep(1)
+        ok, code = attempt(send, text, note_markup(rows))
+        if not ok and refused(code) and code != 429:
+            ok, code = attempt(send, text)  # once, without the buttons
+        if not ok and refused(code):
+            lost += [e["user_id"] for e in chunk]
+        elif ok and any(len(row) == 1 for row in rows):
+            copy_needed = True
+    if copy_needed:
+        try:
+            bot.send_message(DOC_ID, LEAVER_MESSAGE, disable_web_page_preview=True)
+        except Exception as ex:
+            print(f"❌ Could not send Doc the message to copy: {ex}")
+    if lost:  # refused by Telegram, so try again with the next note
+        with lock:
+            for e in pending:
+                if e["user_id"] in lost:
+                    e.pop("noted", None)
+            save_db()
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ldone:"))
+def leaver_done(call):
+    """Doc's "Done" tick: that member drops off later notes, the daily list and /left."""
+    if call.from_user.id != DOC_ID:
+        bot.answer_callback_query(call.id)
+        return
+    user_id = int(call.data.split(":", 1)[1])
+    with lock:
+        for e in db.get("left", []):
+            if e["user_id"] == user_id:
+                e["done"] = time.time()
+        save_db()
+    try:
+        bot.answer_callback_query(call.id, "Marked as done. Thank you 🙏")
+        markup = types.InlineKeyboardMarkup()  # the same buttons, without this member's row
+        for row in call.message.reply_markup.keyboard:
+            if not any(b.callback_data == call.data for b in row):
+                markup.row(*row)
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=markup)
+    except Exception as ex:
+        print(f"⚠️ Could not update the note's buttons: {ex}")
+
+
 @bot.message_handler(commands=["left"], func=lambda m: m.chat.type == "private" and m.from_user.id == DOC_ID)
 def left_lately(message):
     """/left [days]: Doc's list of members who left in the last N days (default 7)."""
     parts = message.text.split()
     days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 7
-    entries = [e for e in db.get("left", []) if time.time() - e["ts"] < days * 86400]
+    recent = [e for e in db.get("left", []) if time.time() - e["ts"] < days * 86400]
+    entries = [e for e in recent if not e.get("done")]
     if not entries:
-        bot.reply_to(message, f"🙏 Nobody has left in the last {days} days.")
+        bot.reply_to(message, f"🙏 All done: no one is waiting from the last {days} days." if recent
+                     else f"🙏 Nobody has left in the last {days} days.")
         return
     gone = sum(1 for e in entries if not e.get("back"))
     def send(text, **options):
